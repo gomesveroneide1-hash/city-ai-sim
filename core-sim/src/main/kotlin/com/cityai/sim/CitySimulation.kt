@@ -49,7 +49,7 @@ class CitySimulation(seed: Long = 42L) {
 
     private var generation = 0
     private var day = 0
-    private var cyclePhase = 0.0
+    private var cyclePhase = 0.2
     private var cycleValue = 0f
     private var cash = 1500.0
     private var debt = 0.0
@@ -115,7 +115,7 @@ class CitySimulation(seed: Long = 42L) {
     fun startNewGeneration(logEvent: Boolean = true): CitySnapshot {
         generation += 1
         day = 0
-        cyclePhase = rng.nextDouble() * 2.0 * PI
+        cyclePhase = 0.2
         cycleValue = sin(cyclePhase).toFloat()
         cash = 1500.0
         debt = 0.0
@@ -168,7 +168,7 @@ class CitySimulation(seed: Long = 42L) {
         if (logEvent) {
             addEvent("Nova Cidade #$generation fundada! IA mantém a memória.", EventTone.INFO)
         } else {
-            addEvent("Cidade #1 iniciada (v0.3.0: economia realista + revoltas).", EventTone.INFO)
+            addEvent("Cidade #1 iniciada (v0.3.2: recompensas e máscara calibradas).", EventTone.INFO)
         }
         return snapshot()
     }
@@ -259,7 +259,6 @@ class CitySimulation(seed: Long = 42L) {
         for (i in 0 until 7) s[k++] = happy[i]
         for (i in 0 until 7) s[k++] = tension[i]
         for (i in 0 until 7) s[k++] = shares[i] * 3f
-        // 3 novas variáveis do contrato v2
         s[k++] = cycleValue.coerceIn(-1f, 1f)
         s[k++] = trustInAi.coerceIn(0f, 1f)
         s[k++] = commerceSaturation.coerceIn(0f, 1f)
@@ -271,7 +270,9 @@ class CitySimulation(seed: Long = 42L) {
         val actions = CityAction.entries
         val mask = BooleanArray(ACTION_COUNT) { true }
         for (i in actions.indices) {
-            if (cash < actionCost(actions[i])) mask[i] = false
+            val cost = actionCost(actions[i])
+            // FIX CRÍTICO: ações grátis (Imposto/Subsídio/Poupar) continuam liberadas com caixa negativo!
+            if (cost > 0.0 && cash < cost) mask[i] = false
         }
         if (tax >= 0.44f) mask[CityAction.TAX_UP.ordinal] = false
         if (tax <= 0.06f) mask[CityAction.TAX_DOWN.ordinal] = false
@@ -292,11 +293,14 @@ class CitySimulation(seed: Long = 42L) {
     fun step(actionIndex: Int): StepResult {
         val action = CityAction.entries[actionIndex.coerceIn(0, ACTION_COUNT - 1)]
         val prevWealth = netWealth()
+        val prevGdp = lastGdp
         val prevRevolt = revoltLevel
+        val wasCrisisOrAlert = (alertType != DisasterType.NONE || disasterType != DisasterType.NONE)
+        var boughtShieldInCrisis = false
         val cost = actionCost(action)
         var rare = false
 
-        if (cash >= cost) {
+        if (cost == 0.0 || cash >= cost) {
             cash -= cost
             when (action) {
                 CityAction.HOLD -> Unit
@@ -322,6 +326,7 @@ class CitySimulation(seed: Long = 42L) {
                 CityAction.SUBSIDY_DOWN -> subsidy = (subsidy - 0.05f).coerceIn(0f, 0.40f)
                 CityAction.CIVIL_DEFENSE -> {
                     emergencyShield = min(6, emergencyShield + 3)
+                    if (wasCrisisOrAlert) boughtShieldInCrisis = true
                     addEvent("IA ativou 🚨 Defesa Civil (custo $${cost.toInt()}, escudo: $emergencyShield).", EventTone.INFO)
                 }
                 CityAction.NEGOTIATE -> {
@@ -364,12 +369,10 @@ class CitySimulation(seed: Long = 42L) {
         val secRatio = clampD((security * 180.0) / max(100.0, pop), 0.0, 1.8)
         val overPolice = max(0.0, secRatio - 0.75)
 
-        // Retorno decrescente nos parques (sqrt)
         val polDelta = ind * 0.017 + fossilPwr * 0.022 - sqrt(park.toDouble()) * 0.032 - cleanPwr * 0.005 - 0.004
         pollution = (pollution + polDelta.toFloat()).coerceIn(0f, 1f)
         tech = (tech + shares[2] * healthEdu * 0.006f).coerceIn(1f, 3f)
 
-        // Acoplamento de demanda do Comércio (anti-spam!)
         val comDemand = (pop / 85.0) * (0.75 + happy[5] * 0.55) + ind * 1.15
         val effCom = min(com.toDouble(), comDemand) + max(0.0, com - comDemand) * 0.22
         commerceSaturation = clampD(max(0.0, com - comDemand) / max(1.0, com.toDouble()), 0.0, 1.0).toFloat()
@@ -427,7 +430,6 @@ class CitySimulation(seed: Long = 42L) {
             happy[i] = (happy[i] + (targets[i] - happy[i]) * 0.24f).coerceIn(0f, 1f)
         }
 
-        // Eixo lento: Confiança na IA
         if (cash < 0.0) trustInAi = (trustInAi - 0.015f).coerceIn(0f, 1f)
         if (revoltLevel >= 2) trustInAi = (trustInAi - 0.020f).coerceIn(0f, 1f)
         if (overPolice > 0.2) trustInAi = (trustInAi - 0.008f).coerceIn(0f, 1f)
@@ -449,13 +451,15 @@ class CitySimulation(seed: Long = 42L) {
         }
 
         val avgT = tension.average().toFloat()
-        if (avgT > 0.68f || tension[6] > 0.86f) {
-            revoltLevel = min(4, revoltLevel + 1)
-            rare = true
-        } else if (avgT > 0.50f || tension[6] > 0.72f) {
-            revoltLevel = min(3, max(revoltLevel, 1))
-            rare = true
-        } else if (avgT < 0.38f && revoltLevel > 0) {
+        if (revoltLevel == 0 && (avgT > 0.42f || tension[6] > 0.72f)) {
+            revoltLevel = 1; rare = true
+        } else if (revoltLevel == 1 && (avgT > 0.50f || (tension[6] > 0.85f && avgT > 0.35f))) {
+            revoltLevel = 2; rare = true
+        } else if (revoltLevel == 2 && (avgT > 0.60f || (tension[6] > 0.92f && avgT > 0.44f))) {
+            revoltLevel = 3; rare = true
+        } else if (revoltLevel == 3 && avgT > 0.70f && tension[6] > 0.78f) {
+            revoltLevel = 4; rare = true
+        } else if (avgT < 0.36f && revoltLevel > 0) {
             revoltLevel -= 1
         }
         if (revoltLevel != prevRevolt && revoltLevel >= 2) {
@@ -531,22 +535,28 @@ class CitySimulation(seed: Long = 42L) {
         var endReason: String? = null
         when {
             cash < -500.0 -> { done = true; endReason = "Falência"; rare = true }
-            revoltLevel >= 4 && rng.nextFloat() < 0.42f -> { done = true; endReason = "Revolução"; rare = true }
+            revoltLevel >= 4 && day > 10 && rng.nextFloat() < 0.42f -> { done = true; endReason = "Revolução"; rare = true }
             day >= 220 -> { done = true; endReason = "Era Próspera" }
         }
 
-        // Recompensa escalada [-1.5, +1.5] para Q-values limpos e estáveis
+        // Recompensa calibrada v0.3.2:
+        // 1) Patrimônio reconhece 88-92% do custo de obras (não pune investir!)
+        // 2) PIB premia CRESCIMENTO (não dá +0.16 grátis só por estar parado!)
+        // 3) Defesa Civil em alerta recebe bônus claro de prevenção!
+        // 4) Penalidade/bônus final fora do clamp intermediário (sinal forte contra falência!)
         val dWealth = tanh((curWealth - prevWealth) / 300.0)
         val dFlow = tanh((taxRev - expense) / 180.0)
-        val dGdp = tanh(gdp / 1300.0) * 0.25
+        val dGdp = tanh((gdp - prevGdp) / 250.0) * 0.28 + tanh(gdp / 3000.0) * 0.08
         val revoltPen = revoltLevel * 0.14 + max(0.0, avgT - 0.45) * 0.25
-        val happyBonus = (happy.average() - 0.50) * 0.18 + (trustInAi - 0.50) * 0.10
+        val happyBonus = (happy.average() - 0.50) * 0.16 + (trustInAi - 0.50) * 0.10
         val dmgPen = tanh(disasterDmg / 200.0) * 0.22
         val polPen = max(0.0, pollution - 0.45) * 0.18
-        var reward = (dWealth * 0.48 + dFlow * 0.34 + dGdp + happyBonus - revoltPen - dmgPen - polPen)
+        val prepBonus = if (boughtShieldInCrisis) 0.35 else 0.0
+        var reward = (dWealth * 0.42 + dFlow * 0.36 + dGdp + happyBonus + prepBonus - revoltPen - dmgPen - polPen)
+            .coerceIn(-1.2, 1.2)
         if (endReason == "Falência" || endReason == "Revolução") reward -= 1.2
-        if (endReason == "Era Próspera") reward += 0.9
-        val finalReward = reward.coerceIn(-1.5, 1.5).toFloat()
+        if (endReason == "Era Próspera") reward += 1.0
+        val finalReward = reward.coerceIn(-2.4, 2.2).toFloat()
 
         recordHistoryPoint()
 
@@ -646,16 +656,16 @@ class CitySimulation(seed: Long = 42L) {
     }
 
     private fun powerBalance(): Pair<Int, Int> {
-        val supply = cleanPwr * 14 + fossilPwr * 18
+        val supply = cleanPwr * 18 + fossilPwr * 22
         val demand = res * 3 + com * 5 + ind * 7 + healthEdu * 2
         return supply to max(1, demand)
     }
 
     private fun netWealth(): Double {
         val assets = (
-            res * 160 + com * 220 + ind * 250 +
-                cleanPwr * 300 + fossilPwr * 140 +
-                healthEdu * 260 + security * 200 + park * 110
+            res * 180 + com * 235 + ind * 270 +
+                cleanPwr * 310 + fossilPwr * 150 +
+                healthEdu * 280 + security * 210 + park * 125
             ).toDouble()
         return cash + assets - debt
     }
