@@ -16,7 +16,7 @@ enum class CityAction(
     BUILD_FOSSIL_POWER("Usina Fóssil", "E.Fóssil", 170.0, "⛽"),
     BUILD_HEALTH_EDU("Saúde / Escola", "Saúde", 310.0, "🏥"),
     BUILD_SECURITY("Segurança / Bombeiros", "Segurança", 230.0, "🛡️"),
-    BUILD_PARK("Parque / Lazer", "Parque", 130.0, "🌳"),
+    BUILD_PARK("Parque / Lazer", "Parque", 140.0, "🌳"),
     TAX_UP("Subir Imposto (+2%)", "Imp +2%", 0.0, "📈"),
     TAX_DOWN("Baixar Imposto (-2%)", "Imp -2%", 0.0, "📉"),
     SUBSIDY_UP("Aumentar Subsídio", "Sub +5%", 0.0, "🤝"),
@@ -41,6 +41,12 @@ enum class RevoltStage(val level: Int, val label: String) {
     STRIKE(2, "Greve Geral"),
     RIOT(3, "Motim"),
     REVOLUTION(4, "Revolução")
+}
+
+enum class EconomicCycle(val label: String, val icon: String) {
+    BOOM("Boom", "🚀"),
+    STABLE("Estável", "⚖️"),
+    RECESSION("Recessão", "📉")
 }
 
 enum class TileType(val colorHex: Long) {
@@ -82,6 +88,7 @@ data class HistoryPoint(
     val avgTension: Float
 )
 
+@Serializable
 data class GenerationRecord(
     val generation: Int,
     val daysSurvived: Int,
@@ -104,10 +111,15 @@ data class CitySnapshot(
     val subsidyRate: Float,
     val techLevel: Float,
     val pollution: Float,
+    val trustInAi: Float,
+    val economicCycle: EconomicCycle,
+    val economicCycleValue: Float,
+    val commerceSaturation: Float,
     val powerSupply: Int,
     val powerDemand: Int,
     val unemployment: Float,
     val emergencyShield: Int,
+    val civilDefenseCost: Double,
     val alertType: DisasterType,
     val alertDays: Int,
     val disasterType: DisasterType,

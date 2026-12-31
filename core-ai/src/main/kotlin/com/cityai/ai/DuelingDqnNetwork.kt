@@ -2,6 +2,8 @@ package com.cityai.ai
 
 import kotlinx.serialization.Serializable
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.ln
 import kotlin.math.max
 import kotlin.math.pow
 import kotlin.math.sqrt
@@ -35,7 +37,6 @@ class DuelingDqnNetwork(
     var wa = FloatArray(hiddenSize * outputSize)
     var ba = FloatArray(outputSize)
 
-    // Estado do otimizador Adam
     private var mW1 = FloatArray(w1.size); private var vW1 = FloatArray(w1.size)
     private var mB1 = FloatArray(b1.size); private var vB1 = FloatArray(b1.size)
     private var mWv = FloatArray(wv.size); private var vWv = FloatArray(wv.size)
@@ -44,7 +45,6 @@ class DuelingDqnNetwork(
     private var mBa = FloatArray(ba.size); private var vBa = FloatArray(ba.size)
     private var adamStep = 0
 
-    // Gradientes reutilizáveis para evitar alocação em excesso no celular
     private val gW1 = FloatArray(w1.size)
     private val gB1 = FloatArray(b1.size)
     private val gWv = FloatArray(wv.size)
@@ -88,6 +88,30 @@ class DuelingDqnNetwork(
         other.ba.copyInto(ba)
     }
 
+    // Atualização suave do alvo (evita saltos bruscos de TD-Error!)
+    fun polyakUpdateFrom(source: DuelingDqnNetwork, tau: Float) {
+        val inv = 1f - tau
+        for (i in w1.indices) w1[i] = inv * w1[i] + tau * source.w1[i]
+        for (i in b1.indices) b1[i] = inv * b1[i] + tau * source.b1[i]
+        for (i in wv.indices) wv[i] = inv * wv[i] + tau * source.wv[i]
+        bv = inv * bv + tau * source.bv
+        for (i in wa.indices) wa[i] = inv * wa[i] + tau * source.wa[i]
+        for (i in ba.indices) ba[i] = inv * ba[i] + tau * source.ba[i]
+    }
+
+    // Combate à perda de plasticidade em aprendizado contínuo infinito
+    fun shrinkAndPerturb(keep: Float = 0.992f, noiseScale: Float = 0.008f, seed: Long = rng.nextLong()) {
+        val r = Random(seed)
+        val s1 = sqrt(2.0 / inputSize).toFloat() * noiseScale
+        val s2 = sqrt(1.0 / hiddenSize).toFloat() * noiseScale
+        for (i in w1.indices) w1[i] = w1[i] * keep + gaussian(r) * s1
+        for (i in b1.indices) b1[i] = b1[i] * keep
+        for (i in wv.indices) wv[i] = wv[i] * keep + gaussian(r) * s2
+        bv *= keep
+        for (i in wa.indices) wa[i] = wa[i] * keep + gaussian(r) * s2
+        for (i in ba.indices) ba[i] = ba[i] * keep
+    }
+
     fun exportWeights(): BrainWeights = BrainWeights(
         inputSize = inputSize,
         hiddenSize = hiddenSize,
@@ -100,20 +124,60 @@ class DuelingDqnNetwork(
         ba = ba.copyOf()
     )
 
-    fun importWeights(w: BrainWeights): Boolean {
-        if (w.inputSize != inputSize || w.hiddenSize != hiddenSize || w.outputSize != outputSize) return false
-        if (w.w1.size != w1.size || w.b1.size != b1.size || w.wv.size != wv.size ||
-            w.wa.size != wa.size || w.ba.size != ba.size
+    // Migração segura com Zero-Padding e mapeamento por nome de features/ações!
+    fun importWeightsWithMigration(
+        w: BrainWeights,
+        oldFeatures: List<String>?,
+        newFeatures: List<String>,
+        oldActions: List<String>?,
+        newActions: List<String>
+    ): Boolean {
+        if (w.hiddenSize != hiddenSize) return false
+        if (w.w1.size != w.inputSize * w.hiddenSize || w.b1.size != w.hiddenSize ||
+            w.wv.size != w.hiddenSize || w.wa.size != w.hiddenSize * w.outputSize || w.ba.size != w.outputSize
         ) return false
         if (!w.bv.isFinite() || w.w1.any { !it.isFinite() } || w.b1.any { !it.isFinite() } ||
             w.wv.any { !it.isFinite() } || w.wa.any { !it.isFinite() } || w.ba.any { !it.isFinite() }
         ) return false
-        w.w1.copyInto(w1)
+
+        // Inicializa entradas novas com 0f (Zero-Pad preserva a função exata antiga!)
+        val nextW1 = FloatArray(inputSize * hiddenSize)
+        if (oldFeatures != null && oldFeatures.size == w.inputSize && newFeatures.size == inputSize) {
+            val newIndexMap = newFeatures.withIndex().associate { it.value to it.index }
+            for (oldI in oldFeatures.indices) {
+                val targetI = newIndexMap[oldFeatures[oldI]] ?: continue
+                for (j in 0 until hiddenSize) nextW1[targetI * hiddenSize + j] = w.w1[oldI * hiddenSize + j]
+            }
+        } else {
+            val copyIn = minOf(w.inputSize, inputSize)
+            for (i in 0 until copyIn) {
+                for (j in 0 until hiddenSize) nextW1[i * hiddenSize + j] = w.w1[i * hiddenSize + j]
+            }
+        }
+
+        val nextWa = FloatArray(hiddenSize * outputSize)
+        val nextBa = FloatArray(outputSize)
+        if (oldActions != null && oldActions.size == w.outputSize && newActions.size == outputSize) {
+            val newActMap = newActions.withIndex().associate { it.value to it.index }
+            for (oldO in oldActions.indices) {
+                val targetO = newActMap[oldActions[oldO]] ?: continue
+                nextBa[targetO] = w.ba[oldO]
+                for (j in 0 until hiddenSize) nextWa[j * outputSize + targetO] = w.wa[j * w.outputSize + oldO]
+            }
+        } else {
+            val copyOut = minOf(w.outputSize, outputSize)
+            for (o in 0 until copyOut) {
+                nextBa[o] = w.ba[o]
+                for (j in 0 until hiddenSize) nextWa[j * outputSize + o] = w.wa[j * w.outputSize + o]
+            }
+        }
+
+        nextW1.copyInto(w1)
         w.b1.copyInto(b1)
         w.wv.copyInto(wv)
         bv = w.bv
-        w.wa.copyInto(wa)
-        w.ba.copyInto(ba)
+        nextWa.copyInto(wa)
+        nextBa.copyInto(ba)
         resetOptimizer()
         return true
     }
@@ -163,7 +227,6 @@ class DuelingDqnNetwork(
         val gBa: FloatArray
     )
 
-    // Usado no teste unitário de diferenças finitas (MSE = 0.5 * err^2)
     fun singleMseLossAndGrads(x: FloatArray, action: Int, target: Float): SingleGrad {
         val z1 = FloatArray(hiddenSize)
         val h = FloatArray(hiddenSize)
@@ -203,7 +266,8 @@ class DuelingDqnNetwork(
         states: Array<FloatArray>,
         actions: IntArray,
         targets: FloatArray,
-        lr: Float = 0.0025f
+        lr: Float = 0.002f,
+        weightDecay: Float = 0.0001f
     ): Float {
         val batchSize = states.size
         if (batchSize == 0) return 0f
@@ -225,7 +289,6 @@ class DuelingDqnNetwork(
             forwardInternal(x, z1, h, adv, q)
             val err = q[act] - targets[b]
             tdAbsSum += abs(err)
-            // Huber loss: gradiente limitado entre -1 e 1
             val gradSel = err.coerceIn(-1f, 1f) * invB
             val dV = gradSel
             val dQMean = dV / outputSize
@@ -248,7 +311,6 @@ class DuelingDqnNetwork(
             }
         }
 
-        // Global norm gradient clipping (anti-explosão)
         var normSq = (gBv * gBv).toDouble()
         for (v in gW1) normSq += v * v
         for (v in gB1) normSq += v * v
@@ -257,7 +319,7 @@ class DuelingDqnNetwork(
         for (v in gBa) normSq += v * v
         val norm = sqrt(normSq).toFloat()
         if (!norm.isFinite()) return 0f
-        val clip = if (norm > 5f) 5f / norm else 1f
+        val clip = if (norm > 4f) 4f / norm else 1f
 
         adamStep += 1
         val b1c = 0.9f
@@ -266,11 +328,11 @@ class DuelingDqnNetwork(
         val bc1 = max(1e-6f, 1f - b1c.pow(adamStep))
         val bc2 = max(1e-6f, 1f - b2c.pow(adamStep))
 
-        adamArray(w1, gW1, mW1, vW1, clip, lr, b1c, b2c, bc1, bc2, eps)
-        adamArray(b1, gB1, mB1, vB1, clip, lr, b1c, b2c, bc1, bc2, eps)
-        adamArray(wv, gWv, mWv, vWv, clip, lr, b1c, b2c, bc1, bc2, eps)
-        adamArray(wa, gWa, mWa, vWa, clip, lr, b1c, b2c, bc1, bc2, eps)
-        adamArray(ba, gBa, mBa, vBa, clip, lr, b1c, b2c, bc1, bc2, eps)
+        adamArray(w1, gW1, mW1, vW1, clip, lr, b1c, b2c, bc1, bc2, eps, weightDecay)
+        adamArray(b1, gB1, mB1, vB1, clip, lr, b1c, b2c, bc1, bc2, eps, 0f)
+        adamArray(wv, gWv, mWv, vWv, clip, lr, b1c, b2c, bc1, bc2, eps, weightDecay)
+        adamArray(wa, gWa, mWa, vWa, clip, lr, b1c, b2c, bc1, bc2, eps, weightDecay)
+        adamArray(ba, gBa, mBa, vBa, clip, lr, b1c, b2c, bc1, bc2, eps, 0f)
         val gb = gBv * clip
         mBv = b1c * mBv + (1f - b1c) * gb
         vBv = b2c * vBv + (1f - b2c) * gb * gb
@@ -282,22 +344,22 @@ class DuelingDqnNetwork(
 
     private fun adamArray(
         p: FloatArray, g: FloatArray, m: FloatArray, v: FloatArray,
-        clip: Float, lr: Float, b1: Float, b2: Float, bc1: Float, bc2: Float, eps: Float
+        clip: Float, lr: Float, b1: Float, b2: Float, bc1: Float, bc2: Float, eps: Float, wd: Float
     ) {
+        val decay = 1f - lr * wd
         for (i in p.indices) {
             val gi = g[i] * clip
             m[i] = b1 * m[i] + (1f - b1) * gi
             v[i] = b2 * v[i] + (1f - b2) * gi * gi
-            val updated = p[i] - lr * (m[i] / bc1) / (sqrt(v[i] / bc2) + eps)
+            val updated = p[i] * decay - lr * (m[i] / bc1) / (sqrt(v[i] / bc2) + eps)
             if (updated.isFinite()) p[i] = updated
         }
     }
 
     private fun gaussian(r: Random): Float {
-        // Box-Muller simples
         var u1 = r.nextDouble()
         if (u1 < 1e-7) u1 = 1e-7
         val u2 = r.nextDouble()
-        return (sqrt(-2.0 * kotlin.math.ln(u1)) * kotlin.math.cos(2.0 * Math.PI * u2)).toFloat()
+        return (sqrt(-2.0 * ln(u1)) * cos(2.0 * Math.PI * u2)).toFloat()
     }
 }

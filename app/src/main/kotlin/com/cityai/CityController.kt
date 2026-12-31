@@ -7,6 +7,7 @@ import com.cityai.sim.CityAction
 import com.cityai.sim.CitySimulation
 import com.cityai.sim.CitySnapshot
 import com.cityai.sim.DisasterType
+import com.cityai.sim.GenerationRecord
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -17,6 +18,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
 import java.io.File
 
 enum class SimSpeed(val label: String, val delayMs: Long, val stepsPerTick: Int) {
@@ -40,13 +43,21 @@ data class AppUiState(
 )
 
 class CityController(context: Context) {
-    private val brainFile = File(context.applicationContext.filesDir, "cityai_brain.json")
+    private val json = Json { ignoreUnknownKeys = true }
+    private val filesDir = context.applicationContext.filesDir
+    private val brainFile = File(filesDir, "cityai_brain.json")
+    private val brainTmp = File(filesDir, "cityai_brain.json.tmp")
+    private val brainBak = File(filesDir, "cityai_brain.json.bak")
+
     private val lock = Any()
     private val sim = CitySimulation(seed = System.currentTimeMillis())
     private val agent = CityAgent(
         stateSize = CitySimulation.STATE_SIZE,
         actionCount = CitySimulation.ACTION_COUNT,
         hiddenSize = 48,
+        featureNames = CitySimulation.FEATURE_NAMES,
+        actionNames = CitySimulation.ACTION_NAMES,
+        simContractVersion = CitySimulation.SIM_CONTRACT_VERSION,
         seed = System.currentTimeMillis() xor 0x5A5A5AL
     )
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -61,12 +72,10 @@ class CityController(context: Context) {
     private var autoSaveCounter = 0
 
     private val _state: MutableStateFlow<AppUiState>
-
     val state: StateFlow<AppUiState>
 
     init {
-        val loaded = loadBrainInternal()
-        saveMessage = if (loaded) "Cérebro carregado da memória!" else "IA nova iniciada do zero."
+        saveMessage = loadBrainWithBackup()
         _state = MutableStateFlow(buildUiStateLocked())
         state = _state.asStateFlow()
         startLoop()
@@ -157,17 +166,52 @@ class CityController(context: Context) {
             lastReward = 0f
             saveMessage = "Novo cérebro bebê criado do zero!"
             if (brainFile.exists()) brainFile.delete()
+            if (brainBak.exists()) brainBak.delete()
+            if (brainTmp.exists()) brainTmp.delete()
             _state.value = buildUiStateLocked()
         }
     }
 
+    fun exportBrainText(): String = synchronized(lock) {
+        val gensJson = json.encodeToString(sim.snapshot().generations)
+        agent.exportJson(gensJson)
+    }
+
+    fun importBrainText(raw: String): String {
+        val msg: String
+        synchronized(lock) {
+            val res = agent.importJson(raw)
+            if (res.success) {
+                restoreGenerationsSafe(res.generationsJson)
+                saveBrain(silent = true)
+                lastActionLabel = "Cérebro importado"
+                lastActionIcon = "🧬"
+            }
+            msg = res.message
+            saveMessage = msg
+            _state.value = buildUiStateLocked()
+        }
+        return msg
+    }
+
+    // Escrita atômica: grava em .tmp -> move atual para .bak -> renomeia .tmp para final
     fun saveBrain(silent: Boolean = false) {
-        val raw = synchronized(lock) { agent.exportJson() }
+        val raw = exportBrainText()
         try {
-            brainFile.writeText(raw)
+            brainTmp.writeText(raw)
+            if (brainFile.exists()) {
+                if (brainBak.exists()) brainBak.delete()
+                brainFile.copyTo(brainBak, overwrite = true)
+            }
+            if (brainFile.exists()) brainFile.delete()
+            val renamed = brainTmp.renameTo(brainFile)
+            if (!renamed) {
+                brainTmp.copyTo(brainFile, overwrite = true)
+                brainTmp.delete()
+            }
             if (!silent) {
                 synchronized(lock) {
-                    saveMessage = "Cérebro salvo (${agent.totalDecisions} decisões)!"
+                    saveMessage = "Salvo com segurança (${agent.totalDecisions} decisões)!"
                     _state.value = buildUiStateLocked()
                 }
             }
@@ -181,12 +225,29 @@ class CityController(context: Context) {
         }
     }
 
-    private fun loadBrainInternal(): Boolean {
-        return try {
-            if (!brainFile.exists()) return false
-            agent.importJson(brainFile.readText())
+    private fun loadBrainWithBackup(): String {
+        val candidates = listOf(brainFile, brainBak)
+        for (file in candidates) {
+            if (!file.exists()) continue
+            try {
+                val res = agent.importJson(file.readText())
+                if (res.success) {
+                    restoreGenerationsSafe(res.generationsJson)
+                    return if (file == brainBak) "${res.message} (recuperado do backup)" else res.message
+                }
+            } catch (_: Exception) {
+                // Tenta próximo candidato (.bak)
+            }
+        }
+        return "IA nova iniciada do zero."
+    }
+
+    private fun restoreGenerationsSafe(rawJson: String) {
+        try {
+            val list = json.decodeFromString<List<GenerationRecord>>(rawJson)
+            if (list.isNotEmpty()) sim.restoreGenerations(list)
         } catch (_: Exception) {
-            false
+            // Sem histórico legado
         }
     }
 
